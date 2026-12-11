@@ -1,23 +1,35 @@
 blueprint:
-  name: Sync To-Do lists
+  name: Sync To-Do lists (Manual)
   description: >
-    Manually syncs active items from one to-do list to another using UID.
-    Supports two modes:
-    - Add only new items
-    - Full two-way sync (add + remove)
+    Безопасная синхронизация двух To-Do списков.
+
+    BUFFER (FullSync OFF):
+    - Добавляет отсутствующие задачи из Source в Target.
+    - Повторно проверяет Target.
+    - Удаляет из Source только задачи, наличие которых в Target подтверждено.
+
+    FULL MIRROR (FullSync ON):
+    - Добавляет отсутствующие задачи из Source в Target.
+    - Повторно получает Target.
+    - Удаляет из Target задачи, которых нет в Source.
+
+    Сравнение списков выполняется по нормализованному summary.
+    Удаление существующих задач выполняется по UID.
+    Добавлены диагностические сообщения и контрольные проверки.
+
   domain: script
 
   input:
     source_list:
       name: Source To-Do List
-      description: Select the source To-Do list to sync from
+      description: Исходный список.
       selector:
         entity:
           domain: todo
 
     target_list:
       name: Target To-Do List
-      description: Select the target To-Do list to sync to
+      description: Целевой список.
       selector:
         entity:
           domain: todo
@@ -25,77 +37,775 @@ blueprint:
     full_sync:
       name: Full sync mode
       description: >
-        If enabled — target list will be fully synchronized
-        (missing items added, extra items removed).
-        If disabled — only new items will be added, nothing removed.
+        OFF — перенос новых задач Source -> Target.
+        ON — Target становится зеркалом Source.
       default: false
       selector:
         boolean: {}
 
+    operation_delay:
+      name: Delay between operations
+      description: Пауза между операциями изменения списков.
+      default: 300
+      selector:
+        number:
+          min: 100
+          max: 3000
+          step: 100
+          unit_of_measurement: ms
+          mode: slider
+
+mode: single
+max_exceeded: warning
+
 sequence:
+
+  # =====================================================
+  # 1. INITIAL VARIABLES
+  # =====================================================
+
   - variables:
       src: !input source_list
       tgt: !input target_list
       full_sync: !input full_sync
+      operation_delay: !input operation_delay
 
-  # Get active items from source list
+  # =====================================================
+  # 2. SAFETY CHECKS
+  # =====================================================
+
+  - if:
+      - condition: template
+        value_template: "{{ src == tgt }}"
+    then:
+      - action: system_log.write
+        data:
+          level: error
+          logger: todo_sync
+          message: >
+            ERROR: Source and Target are identical: {{ src }}
+
+      - stop: "Source and Target must be different"
+
+  # Проверяем доступность обеих сущностей.
+  - if:
+      - condition: template
+        value_template: >
+          {{
+            states(src) in ['unknown', 'unavailable']
+            or
+            states(tgt) in ['unknown', 'unavailable']
+          }}
+    then:
+      - action: system_log.write
+        data:
+          level: error
+          logger: todo_sync
+          message: >
+            ERROR: To-Do entity unavailable.
+            Source={{ src }} ({{ states(src) }}),
+            Target={{ tgt }} ({{ states(tgt) }})
+
+      - stop: "Source or Target is unavailable"
+
+  # =====================================================
+  # 3. START
+  # =====================================================
+
+  - action: logbook.log
+    data:
+      name: To-Do Sync
+      message: >
+        START:
+        Source={{ src }},
+        Target={{ tgt }},
+        FullSync={{ full_sync }}
+
+  # =====================================================
+  # 4. GET INITIAL DATA
+  # =====================================================
+
   - action: todo.get_items
     target:
       entity_id: "{{ src }}"
     data:
       status: needs_action
-    response_variable: source_items
+    response_variable: source_response
 
-  # Get active items from target list
   - action: todo.get_items
     target:
       entity_id: "{{ tgt }}"
     data:
       status: needs_action
-    response_variable: target_items
+    response_variable: target_response
+
+  # =====================================================
+  # 5. PREPARE DATA
+  # =====================================================
 
   - variables:
-      source_list_items: "{{ source_items.get(src, {}).get('items', []) }}"
-      target_list_items: "{{ target_items.get(tgt, {}).get('items', []) }}"
-      source_count: "{{ source_list_items | length }}"
-      target_count: "{{ target_list_items | length }}"
+      source_list_items: >
+        {{ source_response.get(src, {}).get('items', []) }}
 
-  # Add missing items to target list
-  - repeat:
-      count: "{{ source_count }}"
-      sequence:
-        - variables:
-            item: "{{ source_list_items[repeat.index - 1] }}"
-            item_uid: "{{ item.uid }}"
+      target_list_items: >
+        {{ target_response.get(tgt, {}).get('items', []) }}
 
-        - condition: template
-          value_template: >
-            {{ item_uid not in (target_list_items | map(attribute='uid') | list) }}
+      source_normalized: >
+        {{
+          source_response.get(src, {}).get('items', [])
+          | map(attribute='summary')
+          | map('lower')
+          | map('trim')
+          | list
+        }}
 
-        - action: todo.add_item
-          target:
-            entity_id: "{{ tgt }}"
-          data:
-            item: "{{ item.summary }}"
+      target_normalized: >
+        {{
+          target_response.get(tgt, {}).get('items', [])
+          | map(attribute='summary')
+          | map('lower')
+          | map('trim')
+          | list
+        }}
 
-  # Remove extra items from target list
-  # Executed ONLY when full_sync mode is enabled
-  - condition: template
-    value_template: "{{ full_sync }}"
+  # Не продолжаем при некорректном ответе API.
+  - if:
+      - condition: template
+        value_template: >
+          {{
+            source_response.get(src) is none
+            or target_response.get(tgt) is none
+          }}
+    then:
+      - action: logbook.log
+        data:
+          name: To-Do Sync
+          message: "ERROR: Invalid response from todo.get_items"
 
-  - repeat:
-      count: "{{ target_count }}"
-      sequence:
-        - variables:
-            item: "{{ target_list_items[repeat.index - 1] }}"
-            item_uid: "{{ item.uid }}"
+      - stop: "Invalid To-Do response"
 
-        - condition: template
-          value_template: >
-            {{ item_uid not in (source_list_items | map(attribute='uid') | list) }}
+  - action: logbook.log
+    data:
+      name: To-Do Sync
+      message: >
+        DATA RECEIVED:
+        Source={{ source_list_items | count }},
+        Target={{ target_list_items | count }}
 
-        - action: todo.remove_item
-          target:
-            entity_id: "{{ tgt }}"
-          data:
-            item: "{{ item_uid }}"
+  # =====================================================
+  # 6. SELECT MODE
+  # =====================================================
+
+  - choose:
+
+      # =================================================
+      # MODE 1 — BUFFER
+      # =================================================
+
+      - conditions:
+          - condition: template
+            value_template: "{{ not full_sync }}"
+
+        sequence:
+
+          - action: logbook.log
+            data:
+              name: To-Do Sync
+              message: "BUFFER: Started"
+
+          # Список задач, которые необходимо проверить
+          # в Target после добавления.
+          - variables:
+              added_candidates: []
+
+          # ---------------------------------------------
+          # 6.1 ADD MISSING ITEMS
+          # ---------------------------------------------
+
+          - repeat:
+              for_each: "{{ source_list_items }}"
+              sequence:
+
+                - variables:
+                    item_summary: "{{ repeat.item.summary | default('') }}"
+                    item_uid: "{{ repeat.item.uid | default('') }}"
+                    normalized: >
+                      {{ item_summary | lower | trim }}
+
+                # Не обрабатываем некорректные элементы.
+                - if:
+                    - condition: template
+                      value_template: >
+                        {{
+                          item_summary | trim != ''
+                          and item_uid | string | trim != ''
+                        }}
+                  then:
+
+                    - if:
+                        - condition: template
+                          value_template: >
+                            {{ normalized not in target_normalized }}
+                      then:
+
+                        - action: logbook.log
+                          data:
+                            name: To-Do Sync
+                            message: >
+                              BUFFER ADD START:
+                              {{ item_summary }}
+
+                        # Если добавление завершится ошибкой,
+                        # продолжим и проверим результат отдельно.
+                        - action: todo.add_item
+                          continue_on_error: true
+                          target:
+                            entity_id: "{{ tgt }}"
+                          data:
+                            item: "{{ item_summary }}"
+
+                        - delay:
+                            milliseconds: "{{ operation_delay }}"
+
+                        # Запоминаем кандидата на удаление.
+                        # Удалять его будем только после проверки Target.
+                        - variables:
+                            added_candidates: >
+                              {{
+                                added_candidates + [{
+                                  'uid': item_uid,
+                                  'summary': item_summary,
+                                  'normalized': normalized
+                                }]
+                              }}
+
+                            target_normalized: >
+                              {{ target_normalized + [normalized] }}
+
+                        - action: logbook.log
+                          data:
+                            name: To-Do Sync
+                            message: >
+                              BUFFER ADD REQUESTED:
+                              {{ item_summary }}
+
+                  else:
+                    - action: logbook.log
+                      data:
+                        name: To-Do Sync
+                        message: >
+                          BUFFER SKIPPED:
+                          Invalid item UID or summary.
+
+          # ---------------------------------------------
+          # 6.2 REFRESH TARGET
+          # ---------------------------------------------
+
+          - action: logbook.log
+            data:
+              name: To-Do Sync
+              message: >
+                BUFFER: Refreshing Target before removal.
+                Candidates={{ added_candidates | count }}
+
+          - action: todo.get_items
+            target:
+              entity_id: "{{ tgt }}"
+            data:
+              status: needs_action
+            response_variable: target_after_add
+
+          - variables:
+              target_after_add_items: >
+                {{ target_after_add.get(tgt, {}).get('items', []) }}
+
+              target_after_add_normalized: >
+                {{
+                  target_after_add.get(tgt, {}).get('items', [])
+                  | map(attribute='summary')
+                  | map('lower')
+                  | map('trim')
+                  | list
+                }}
+
+          # ---------------------------------------------
+          # 6.3 REMOVE ONLY VERIFIED COPIES
+          # ---------------------------------------------
+
+          - repeat:
+              for_each: "{{ added_candidates }}"
+              sequence:
+
+                - variables:
+                    candidate_uid: "{{ repeat.item.uid }}"
+                    candidate_summary: "{{ repeat.item.summary }}"
+                    candidate_normalized: "{{ repeat.item.normalized }}"
+
+                - if:
+                    - condition: template
+                      value_template: >
+                        {{
+                          candidate_normalized
+                          in target_after_add_normalized
+                        }}
+                  then:
+
+                    - action: logbook.log
+                      data:
+                        name: To-Do Sync
+                        message: >
+                          BUFFER REMOVE START:
+                          {{ candidate_summary }},
+                          UID={{ candidate_uid }}
+
+                    # Удаляем по UID из Source.
+                    - action: todo.remove_item
+                      continue_on_error: true
+                      target:
+                        entity_id: "{{ src }}"
+                      data:
+                        item: "{{ candidate_uid }}"
+
+                    - delay:
+                        milliseconds: "{{ operation_delay }}"
+
+                    - action: logbook.log
+                      data:
+                        name: To-Do Sync
+                        message: >
+                          BUFFER REMOVE REQUEST FINISHED:
+                          {{ candidate_summary }},
+                          UID={{ candidate_uid }}
+
+                  else:
+
+                    - action: logbook.log
+                      data:
+                        name: To-Do Sync
+                        message: >
+                          BUFFER REMOVE SKIPPED:
+                          {{ candidate_summary }}.
+                          Target copy was not confirmed.
+
+          - action: logbook.log
+            data:
+              name: To-Do Sync
+              message: "BUFFER: Processing completed"
+
+      # =================================================
+      # MODE 2 — FULL MIRROR
+      # =================================================
+
+      - conditions:
+          - condition: template
+            value_template: "{{ full_sync }}"
+
+        sequence:
+
+          - action: logbook.log
+            data:
+              name: To-Do Sync
+              message: "FULL MIRROR: Started"
+
+          # Максимум две попытки: основная и одна повторная.
+          # Между ними допускается только одна перезагрузка Google Keep.
+          - variables:
+              mirror_verified: false
+              mirror_attempts: 0
+              attempt_count: 0
+
+          - repeat:
+              while:
+                - condition: template
+                  value_template: "{{ not mirror_verified and attempt_count | int < 2 }}"
+              sequence:
+
+                # Счётчик независим от repeat.index вложенных циклов.
+                - variables:
+                    attempt_count: "{{ attempt_count | int + 1 }}"
+
+                - variables:
+                    attempt_number: "{{ attempt_count | int }}"
+                    mirror_attempts: "{{ attempt_count | int }}"
+
+                - action: logbook.log
+                  data:
+                    name: To-Do Sync
+                    message: >
+                      FULL MIRROR: Attempt {{ attempt_number }} of 2 started.
+
+                # Перед каждой попыткой заново читаем оба списка.
+                - action: todo.get_items
+                  target:
+                    entity_id: "{{ src }}"
+                  data:
+                    status: needs_action
+                  response_variable: mirror_source_response
+
+                - action: todo.get_items
+                  target:
+                    entity_id: "{{ tgt }}"
+                  data:
+                    status: needs_action
+                  response_variable: mirror_target_response
+
+                - if:
+                    - condition: template
+                      value_template: >
+                        {{ mirror_source_response.get(src) is none
+                           or mirror_target_response.get(tgt) is none }}
+                  then:
+                    - action: system_log.write
+                      data:
+                        level: error
+                        logger: todo_sync
+                        message: >
+                          FULL MIRROR ERROR: Invalid list response on attempt
+                          {{ attempt_number }}.
+                    - stop: "Invalid To-Do response during mirror"
+
+                - variables:
+                    mirror_source_items: >
+                      {{ mirror_source_response.get(src, {}).get('items', []) }}
+                    mirror_target_items: >
+                      {{ mirror_target_response.get(tgt, {}).get('items', []) }}
+                    mirror_source_normalized: >
+                      {{ mirror_source_response.get(src, {}).get('items', [])
+                         | map(attribute='summary') | map('lower') | map('trim') | list }}
+                    mirror_target_normalized: >
+                      {{ mirror_target_response.get(tgt, {}).get('items', [])
+                         | map(attribute='summary') | map('lower') | map('trim') | list }}
+
+                # 6.4 ADD MISSING ITEMS TO TARGET
+                - repeat:
+                    for_each: "{{ mirror_source_items }}"
+                    sequence:
+                      - variables:
+                          item_summary: "{{ repeat.item.summary | default('') }}"
+                          normalized: "{{ repeat.item.summary | default('') | lower | trim }}"
+
+                      - if:
+                          - condition: template
+                            value_template: >
+                              {{ item_summary | trim != ''
+                                 and normalized not in mirror_target_normalized }}
+                        then:
+                          - action: logbook.log
+                            data:
+                              name: To-Do Sync
+                              message: "MIRROR ADD START: {{ item_summary }}"
+
+                          - action: todo.add_item
+                            continue_on_error: true
+                            target:
+                              entity_id: "{{ tgt }}"
+                            data:
+                              item: "{{ item_summary }}"
+
+                          - delay:
+                              milliseconds: "{{ operation_delay }}"
+
+                          - variables:
+                              mirror_target_normalized: >
+                                {{ mirror_target_normalized + [normalized] }}
+
+                          - action: logbook.log
+                            data:
+                              name: To-Do Sync
+                              message: "MIRROR ADD REQUEST FINISHED: {{ item_summary }}"
+
+                # 6.5 REFRESH TARGET AFTER ADDITIONS
+                - action: todo.get_items
+                  target:
+                    entity_id: "{{ tgt }}"
+                  data:
+                    status: needs_action
+                  response_variable: target_after_mirror_add
+
+                - if:
+                    - condition: template
+                      value_template: "{{ target_after_mirror_add.get(tgt) is none }}"
+                  then:
+                    - action: system_log.write
+                      data:
+                        level: error
+                        logger: todo_sync
+                        message: "FULL MIRROR ERROR: Target refresh failed."
+                    - stop: "Target refresh failed during mirror"
+
+                - variables:
+                    target_after_add_items: >
+                      {{ target_after_mirror_add.get(tgt, {}).get('items', []) }}
+                    target_after_add_normalized: >
+                      {{ target_after_mirror_add.get(tgt, {}).get('items', [])
+                         | map(attribute='summary') | map('lower') | map('trim') | list }}
+                    extra_target_items: >
+                      {% set ns = namespace(items=[]) %}
+                      {% for item in target_after_mirror_add.get(tgt, {}).get('items', []) %}
+                        {% set summary = item.summary | default('') %}
+                        {% set normalized = summary | lower | trim %}
+                        {% if normalized != '' and normalized not in mirror_source_normalized %}
+                          {% set ns.items = ns.items + [item] %}
+                        {% endif %}
+                      {% endfor %}
+                      {{ ns.items }}
+
+                # 6.6 WARNING BEFORE DELETION.
+                # Сообщение отправляется только если есть лишние задачи.
+                - if:
+                    - condition: template
+                      value_template: "{{ extra_target_items | count > 0 }}"
+                  then:
+                    - action: telegram_bot.send_message
+                      data:
+                        config_entry_id: "01KC736CV60QW39DX3A4FHNW0K"
+                        chat_id: 186757704
+                        message: >
+                          Возможны несовпадения:
+
+                          `{{ extra_target_items | map(attribute='summary') | join(', ') }}`
+                        parse_mode: markdown
+
+                # Удаление выполняется только после отправки предупреждения.
+                - action: logbook.log
+                  data:
+                    name: To-Do Sync
+                    message: >
+                      MIRROR REMOVE LOOP STARTED.
+                      Target count={{ target_after_add_items | count }}
+
+                - repeat:
+                    for_each: "{{ target_after_add_items }}"
+                    sequence:
+                      - variables:
+                          item_summary: "{{ repeat.item.summary | default('') }}"
+                          item_uid: "{{ repeat.item.uid | default('') }}"
+                          normalized: "{{ repeat.item.summary | default('') | lower | trim }}"
+
+                      - if:
+                          - condition: template
+                            value_template: >
+                              {{ normalized not in mirror_source_normalized
+                                 and item_uid | string | trim != '' }}
+                        then:
+                          - action: logbook.log
+                            data:
+                              name: To-Do Sync
+                              message: >
+                                MIRROR REMOVE BEFORE: {{ item_summary }}, UID={{ item_uid }}
+
+                          - action: todo.remove_item
+                            continue_on_error: true
+                            target:
+                              entity_id: "{{ tgt }}"
+                            data:
+                              item: "{{ item_uid }}"
+
+                          - delay:
+                              milliseconds: "{{ operation_delay }}"
+
+                          - action: logbook.log
+                            data:
+                              name: To-Do Sync
+                              message: >
+                                MIRROR REMOVE REQUEST FINISHED: {{ item_summary }}, UID={{ item_uid }}
+                        else:
+                          - action: logbook.log
+                            data:
+                              name: To-Do Sync
+                              message: "MIRROR REMOVE SKIPPED: {{ item_summary }}"
+
+                # 6.7 VERIFY BOTH LISTS AFTER MUTATIONS.
+                - delay:
+                    milliseconds: 1000
+
+                - action: todo.get_items
+                  target:
+                    entity_id: "{{ src }}"
+                  data:
+                    status: needs_action
+                  response_variable: verify_source_response
+
+                - action: todo.get_items
+                  target:
+                    entity_id: "{{ tgt }}"
+                  data:
+                    status: needs_action
+                  response_variable: verify_target_response
+
+                - if:
+                    - condition: template
+                      value_template: >
+                        {{ verify_source_response.get(src) is none
+                           or verify_target_response.get(tgt) is none }}
+                  then:
+                    - variables:
+                        mirror_verified: false
+                    - action: system_log.write
+                      data:
+                        level: warning
+                        logger: todo_sync
+                        message: "FULL MIRROR: Verification read failed on attempt {{ attempt_number }}."
+                  else:
+                    - variables:
+                        verify_source_normalized: >
+                          {{ verify_source_response.get(src, {}).get('items', [])
+                             | map(attribute='summary') | map('lower') | map('trim') | list }}
+                        verify_target_normalized: >
+                          {{ verify_target_response.get(tgt, {}).get('items', [])
+                             | map(attribute='summary') | map('lower') | map('trim') | list }}
+                        source_only: >
+                          {{ verify_source_response.get(src, {}).get('items', [])
+                             | map(attribute='summary') | map('lower') | map('trim')
+                             | reject('in', verify_target_response.get(tgt, {}).get('items', [])
+                               | map(attribute='summary') | map('lower') | map('trim') | list)
+                             | list }}
+                        target_only: >
+                          {{ verify_target_response.get(tgt, {}).get('items', [])
+                             | map(attribute='summary') | map('lower') | map('trim')
+                             | reject('in', verify_source_response.get(src, {}).get('items', [])
+                               | map(attribute='summary') | map('lower') | map('trim') | list)
+                             | list }}
+                        mirror_verified: >
+                          {{ (verify_source_response.get(src, {}).get('items', [])
+                               | map(attribute='summary') | map('lower') | map('trim') | list
+                               | reject('in', verify_target_response.get(tgt, {}).get('items', [])
+                                 | map(attribute='summary') | map('lower') | map('trim') | list)
+                               | list | count == 0)
+                             and
+                             (verify_target_response.get(tgt, {}).get('items', [])
+                               | map(attribute='summary') | map('lower') | map('trim') | list
+                               | reject('in', verify_source_response.get(src, {}).get('items', [])
+                                 | map(attribute='summary') | map('lower') | map('trim') | list)
+                               | list | count == 0) }}
+
+                    - action: logbook.log
+                      data:
+                        name: To-Do Sync
+                        message: >
+                          FULL MIRROR VERIFY attempt {{ attempt_number }}:
+                          Source={{ verify_source_normalized | count }},
+                          Target={{ verify_target_normalized | count }},
+                          SourceOnly={{ source_only | count }},
+                          TargetOnly={{ target_only | count }},
+                          Verified={{ mirror_verified }}.
+
+                # Перезагрузка ровно один раз, только после провала первой проверки.
+                - if:
+                    - condition: template
+                      value_template: "{{ not mirror_verified and attempt_number | int == 1 }}"
+                  then:
+                    - action: logbook.log
+                      data:
+                        name: To-Do Sync
+                        message: "Verification failed; reloading Google Keep once before retry 2 of 2."
+                    - action: homeassistant.reload_config_entry
+                      continue_on_error: true
+                      data:
+                        entry_id: "3ac91f3f6dfe3c4944b674bdf36c97a9"
+                    - delay:
+                        seconds: 5
+
+          # Итог двух попыток.
+          - if:
+              - condition: template
+                value_template: "{{ mirror_verified }}"
+            then:
+              - action: logbook.log
+                data:
+                  name: To-Do Sync
+                  message: "FULL MIRROR: SUCCESS after {{ mirror_attempts }} attempt(s)."
+            else:
+              - action: system_log.write
+                data:
+                  level: error
+                  logger: todo_sync
+                  message: >
+                    FULL MIRROR FAILED: Lists still differ after
+                    {{ mirror_attempts }} attempt(s).
+              - action: logbook.log
+                data:
+                  name: To-Do Sync
+                  message: >
+                    ERROR: FULL MIRROR verification failed after
+                    {{ mirror_attempts }} attempt(s).
+
+  # =====================================================
+  # 7. FINAL VERIFICATION
+  # =====================================================
+
+  - action: logbook.log
+    data:
+      name: To-Do Sync
+      message: "FINAL CHECK: Refreshing both lists"
+
+  - action: todo.get_items
+    target:
+      entity_id: "{{ src }}"
+    data:
+      status: needs_action
+    response_variable: final_source_response
+
+  - action: todo.get_items
+    target:
+      entity_id: "{{ tgt }}"
+    data:
+      status: needs_action
+    response_variable: final_target_response
+
+  - variables:
+      final_source_items: >
+        {{ final_source_response.get(src, {}).get('items', []) }}
+
+      final_target_items: >
+        {{ final_target_response.get(tgt, {}).get('items', []) }}
+
+      final_source_normalized: >
+        {{
+          final_source_response.get(src, {}).get('items', [])
+          | map(attribute='summary')
+          | map('lower')
+          | map('trim')
+          | list
+        }}
+
+      final_target_normalized: >
+        {{
+          final_target_response.get(tgt, {}).get('items', [])
+          | map(attribute='summary')
+          | map('lower')
+          | map('trim')
+          | list
+        }}
+
+  # ---------------------------------------------
+  # Final statistics
+  # ---------------------------------------------
+
+  - action: system_log.write
+    data:
+      level: info
+      logger: todo_sync
+      message: >
+        FINAL RESULT:
+        Source={{ final_source_items | count }},
+        Target={{ final_target_items | count }},
+        FullSync={{ full_sync }},
+        SourceOnly={{
+          final_source_normalized
+          | reject('in', final_target_normalized)
+          | list | count
+        }},
+        TargetOnly={{
+          final_target_normalized
+          | reject('in', final_source_normalized)
+          | list | count
+        }}
+
+  - action: logbook.log
+    data:
+      name: To-Do Sync
+      message: >
+        FINISHED: Final statistics recorded.
+        Source={{ final_source_items | count }},
+        Target={{ final_target_items | count }}
