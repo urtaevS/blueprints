@@ -55,6 +55,35 @@ blueprint:
           unit_of_measurement: ms
           mode: slider
 
+    telegram_config_entry_id:
+      name: Telegram Config Entry ID
+      description: ID интеграции Telegram Bot в Home Assistant.
+      selector:
+        text: {}
+
+    telegram_chat_id:
+      name: Telegram Chat ID
+      description: ID чата или пользователя Telegram для уведомлений.
+      selector:
+        text: {}
+
+    reload_google_keep_on_fail:
+      name: Reload Google Keep on failure
+      description: >
+        Если включено — при расхождении списков после первой попытки
+        интеграция Google Keep будет перезагружена перед повторной проверкой.
+      default: false
+      selector:
+        boolean: {}
+
+    google_keep_entry_id:
+      name: Google Keep Config Entry ID
+      description: >
+        ID интеграции Google Keep (нужен только если включена перезагрузка).
+      default: ""
+      selector:
+        text: {}
+
 mode: single
 max_exceeded: warning
 
@@ -69,6 +98,10 @@ sequence:
       tgt: !input target_list
       full_sync: !input full_sync
       operation_delay: !input operation_delay
+      telegram_config_entry_id: !input telegram_config_entry_id
+      telegram_chat_id: !input telegram_chat_id
+      reload_google_keep_on_fail: !input reload_google_keep_on_fail
+      google_keep_entry_id: !input google_keep_entry_id
 
   # =====================================================
   # 2. SAFETY CHECKS
@@ -558,10 +591,10 @@ sequence:
                   then:
                     - action: telegram_bot.send_message
                       data:
-                        config_entry_id: "01KC736CV60QW39DX3A4FHNW0K"
-                        chat_id: 186757704
+                        config_entry_id: "{{ telegram_config_entry_id }}"
+                        chat_id: "{{ telegram_chat_id }}"
                         message: >
-                          Возможны несовпадения:
+                          Обнаружены несовпадения:
 
                           `{{ extra_target_items | map(attribute='summary') | join(', ') }}`
                         parse_mode: markdown
@@ -690,10 +723,17 @@ sequence:
                           TargetOnly={{ target_only | count }},
                           Verified={{ mirror_verified }}.
 
-                # Перезагрузка ровно один раз, только после провала первой проверки.
+                # Перезагрузка ровно один раз, только после провала первой проверки
+                # и только если опция включена.
                 - if:
                     - condition: template
-                      value_template: "{{ not mirror_verified and attempt_number | int == 1 }}"
+                      value_template: >
+                        {{
+                          not mirror_verified
+                          and attempt_number | int == 1
+                          and reload_google_keep_on_fail
+                          and google_keep_entry_id | trim != ''
+                        }}
                   then:
                     - action: logbook.log
                       data:
@@ -702,7 +742,7 @@ sequence:
                     - action: homeassistant.reload_config_entry
                       continue_on_error: true
                       data:
-                        entry_id: "3ac91f3f6dfe3c4944b674bdf36c97a9"
+                        entry_id: "{{ google_keep_entry_id }}"
                     - delay:
                         seconds: 5
 
